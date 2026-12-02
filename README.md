@@ -86,3 +86,12 @@ are capped and the visits endpoint provides a summary. The coverage report recor
 to portal version or account differences. Read-only captures are tested with
 synthetic responses. See [the real validation contract](docs/REAL_VALIDATION.md)
 for authenticated coverage.
+
+## Procedura per agenti
+
+1. **Prepara.** Apri `AGENTS.md` e `project-capsule.yaml` nella radice; verifica con `git status --short --branch` e `git rev-parse HEAD` quale sorgente stai leggendo.
+2. **Esegui.** Per un export incompleto, delimita categoria e intervallo, poi confronta i record selezionati con gli ID e gli artefatti della copia SQLite. Verifica ripresa e deduplica con dati sintetici. Per un riscontro reale usa la sessione autorizzata in sola lettura, quindi conserva nei risultati condivisi solo conteggi aggregati e classi di errore.
+3. **Valida.** Per una modifica esegui `mv-workflow plan --base origin/<ramo-canonico>` e `mv-workflow check --mapped --base origin/<ramo-canonico>` da quel worktree. Sostituisci `<ramo-canonico>` con il ramo indicato dal progetto. Se il piano segnala un percorso senza verifica, esegui il controllo pertinente definito nella capsula e registra il motivo della scelta. Per una regressione generale usa `mv-workflow check --select test_full`.
+4. **Registra.** Registra SHA, comando, exit code e prova osservata. Usa `PASS_LOCAL` per i controlli riusciti su Fedora. Riporta a parte il riscontro operativo eventualmente richiesto e il punto esatto da cui riprendere in caso di blocco.
+
+Riferimenti locali: [`docs/REAL_VALIDATION.md`](docs/REAL_VALIDATION.md).
