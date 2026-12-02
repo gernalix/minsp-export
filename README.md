@@ -2,60 +2,34 @@
 
 Local, resumable exporter for **Min Sundhedsplatform / Epic MyChart**.
 
-The exporter is designed to archive the health information that is visible to the authenticated user without automating or bypassing MitID. It opens a persistent Chrome profile, waits for a normal user login when needed, crawls read-only pages, captures response payloads, and builds local searchable outputs.
+The exporter archives health information using an existing Min Sundhedsplatform session in a dedicated Chrome profile. It combines read-only page capture and targeted MyChart JSON reads in a single searchable SQLite database. Exports are non-interactive and require a valid session.
 
-## Outputs
+## Storage
 
-By default the export root is `~/Documents/MinSP/export`:
+The data lives in one SQLite database, `~/Documents/MinSP/export/state.sqlite`
+by default. It contains original HTML, JSON, PDF and attachments as BLOBs,
+source URLs and SHA-256 digests, crawl checkpoints, coverage reports,
+normalized clinical tables and the full-text search index. Raw BLOBs remain
+the source of truth. SQLite may create temporary journal files during use.
 
-```text
-export/
-├── raw/
-│   ├── html/
-│   ├── json/
-│   ├── pdf/
-│   └── attachments/
-├── normalized/
-│   └── health.sqlite
-├── text/
-│   └── complete-medical-record.md
-├── manifests/
-│   ├── files.jsonl
-│   ├── coverage.json
-│   ├── inventory.json
-│   └── final-report.json
-├── logs/
-└── state.sqlite
-```
+The crawler captures portal pages in the main document and blocks routed POST
+requests. The targeted reader uses a fixed allowlist of read-only POSTs to the
+exact MinSP origin. Account mutations and automated sign-in are outside scope.
+Keep the database on private encrypted storage. The database and the Chrome
+profile contain sensitive data and must stay outside the Git repository.
 
-A successful `export` also creates
-`~/Documents/MinSP/minsp-export-complete-2026-09-22.zip`. The archive contains
-only recorded artifacts under `raw/`, the four manifests listed above, a
-sanitized copy of `state.sqlite`,
-`normalized/health.sqlite`, and `text/complete-medical-record.md`. Browser
-profiles, cookies, session storage, credentials, and logs are excluded. The raw
-artifacts remain the authoritative immutable source; the normalized database is
-a technical projection and never replaces the raw capture.
+### Earlier exports
 
-The crawl checks the exact HTTPS portal origin and captures from the main
-document. It blocks routed write methods during the crawl and keeps MitID
-login manual. Automatic tab interaction requires a reviewed route and label
-with a non-submitting control and a visible selected panel. Automatic
-downloads require an explicit link whose HTTPS destination matches the
-download event. Controls with unknown destinations are left for manual
-review. The archive is published only when the crawl has no pending pages
-or exhausted errors.
+Run `minsp-export normalize` to copy registered files from an earlier
+`raw/` tree into its existing `state.sqlite`. Migration verifies the byte
+length and SHA-256 of every source and rolls back if any source fails
+verification. The old files remain available. Normalized tables are rebuilt
+from the migrated BLOBs.
 
-The normalized database contains a generic record layer plus dedicated tables for lab results, clinical notes, encounters, imaging reports, diagnoses, medications, allergies, appointments, messages, procedures, questionnaires, documents, providers and departments. An FTS5 index makes the captured text searchable.
-
-## Security model
-
-- MitID is always completed manually by the user in the real browser.
-- The project does not store MitID credentials, cookies in the repository, request headers, authorization headers or passwords.
-- The persistent browser profile and export directory are created with user-only permissions.
-- Crawling is navigation-only: the crawler follows same-origin MyChart URLs and does not submit forms.
-- Obviously destructive/action routes such as logout, delete, cancel, payment, compose/send and scheduling workflows are excluded.
-- Captured material is health data. Keep the export local and encrypted; never commit `raw/`, `*.sqlite` or browser profiles.
+Acquisition binds the database to the authenticated self patient. For an older
+archive, use a new `--output` directory or add `--adopt-legacy-archive` only
+after verifying the existing data is yours. A database bound to a different
+patient is rejected.
 
 ## Requirements
 
@@ -70,39 +44,37 @@ without accessing MyChart, Chrome profiles or existing exports.
 
 ## Usage
 
+Use a dedicated Chrome profile containing a valid Min Sundhedsplatform web session.
+Close other Chrome processes using that profile before starting the export.
+The exporter checks the active patient and exits with code 10 if that session
+is unavailable. A web session can expire or end when Chrome closes.
+
 ```bash
-# From the repository root
-bash tools/install-runtime
-# Normal workflow: opens Chrome, lets you complete MitID if needed, then
-# keeps that SAME browser session alive through the complete crawl.
 minsp-export export
-
-# Resume an interrupted crawl in one browser session
 minsp-export crawl
+minsp-export export --pages-only
 
-# Rebuild normalized outputs without revisiting the site
+# Rebuild or query the local archive offline
 minsp-export normalize
-minsp-export render
-
-# Inspect progress and search the local normalized archive
 minsp-export status
-minsp-export search ferritin
+minsp-export search "example analyte"
 ```
 
-`minsp-export export` is the normal workflow. If authentication is required it opens the dedicated Chrome profile, waits for manual MitID, verifies that Chrome has actually returned to an authenticated Min Sundhedsplatform URL, and continues crawling in that same browser context without closing/reopening Chrome. The separate `login` command is diagnostic only and should not be used as a pre-step for an export.
+The targeted reader captures labs including inpatient results, radiology reports,
+home measurements, diagnoses, visit summaries and notes, and referrals.
+`--pages-only` skips the extra reads. Partial reads and their limits are recorded
+in the SQLite `reports` and `observations` tables. A partial run returns 2
+and can be retried.
 
-During the first real crawl, `export` deliberately reopens the durable crawl state after the first captured page while keeping that same authenticated browser context alive. This proves checkpoint/resume without forcing another MitID login. The final export rebuilds a one-row-per-artifact SHA-256 manifest, verifies every artifact, writes the observed pages, controls, responses and downloads to `manifests/coverage.json`, generates the final technical report, and packages the allowlisted local archive only when the crawl has no exhausted errors.
-
-For unattended/incremental runs use:
-
-```bash
-minsp-export crawl --non-interactive
-```
-
-If authentication is required it exits with code **10** instead of attempting to automate MitID. A later authenticated run resumes from the checkpoint.
+The targeted reader is based on the request contracts documented by
+[c3po-initiative/mychart-danish-proxy](https://github.com/c3po-initiative/mychart-danish-proxy/tree/03aba25de594ad983f7637e5120f837cb3134663).
+The proxy also requires an authenticated web session. This implementation keeps
+the session in Chrome and uses a single SQLite database.
 
 ## Completeness
 
-The crawler stores every page and supported network payload it observes and can resume safely, but MyChart installations differ and some sections are JavaScript-driven. The repository therefore separates generic capture from site-specific adapters. A real authenticated reconnaissance pass is required to prove coverage of every section exposed by this Min Sundhedsplatform deployment. That live verification requires a separately authorized runtime task; source checks do not open the portal or require the retired C2/C3 roadmap.
-
-Also note that “everything Min Sundhedsplatform exposes” is not necessarily the complete hospital record; information not made available in the portal cannot be recovered by this exporter.
+The targeted lists request up to 100 result groups or readings. Detail reads
+are capped and the visits endpoint provides a summary. The coverage report records these limits. A server may return fewer results or reject a request due
+to portal version or account differences. Read-only captures are tested with
+synthetic responses. See [the real validation contract](docs/REAL_VALIDATION.md)
+for authenticated coverage.

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-LOGIN_URL = "https://minsundhedsplatform.dk/mychartppr1/Authentication/Login?"
+PORTAL_HOME = "https://minsundhedsplatform.dk/MyChartPPR1/app/home"
 PORTAL_HOST = "minsundhedsplatform.dk"
 PORTAL_PATH_PREFIX = "/mychartppr1/"
 
@@ -57,19 +57,11 @@ SAFE_REVEAL_LABELS = (
 class Settings:
     output_dir: Path = DEFAULT_OUTPUT_DIR
     profile_dir: Path = DEFAULT_PROFILE_DIR
-    login_url: str = LOGIN_URL
     browser_channel: str = "chrome"
+    targeted_reads: bool = True
+    adopt_legacy_archive: bool = False
     max_pages: int = 10_000
     max_depth: int = 24
     max_retries: int = 3
     navigation_timeout_ms: int = 45_000
     settle_ms: int = 900
-    auth_wait_seconds: int = 15 * 60
-
-    @property
-    def normalized_db(self) -> Path:
-        return self.output_dir / "normalized" / "health.sqlite"
-
-    @property
-    def markdown_path(self) -> Path:
-        return self.output_dir / "text" / "complete-medical-record.md"

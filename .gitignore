@@ -14,3 +14,11 @@ text/
 manifests/
 logs/
 chrome-profile/
+.env.*
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+minsp-export-complete*.zip
+storage-state.json

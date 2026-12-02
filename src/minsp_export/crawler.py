@@ -9,7 +9,8 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .browser import AuthRequired, BrowserSession
 from .config import BLOCKED_URL_TOKENS, SAFE_REVEAL_LABELS, Settings, is_portal_url
-from .storage import StateStore
+from .portal_reads import PortalReads
+from .storage import ArchivePatientMismatch, StateStore
 
 
 @dataclass(slots=True)
@@ -21,6 +22,7 @@ class CrawlResult:
     resumed: bool
     checkpoint_interrupted: bool = False
     checkpoint_resumed: bool = False
+    targeted_errors: int = 0
 
 
 def canonical_url(url: str) -> str:
@@ -32,7 +34,7 @@ def eligible_url(url: str) -> bool:
     if not is_portal_url(url):
         return False
     low = canonical_url(url).lower()
-    if "authentication/login" in low:
+    if any(path in low for path in ("/authentication/login", "/home/csrftoken", "/proxyswitch")):
         return False
     return not any(token in low for token in BLOCKED_URL_TOKENS)
 
@@ -412,29 +414,20 @@ class Crawler:
     def run(
         self,
         *,
-        interactive: bool = True,
         expand_safe: bool = True,
         browser: BrowserSession | None = None,
         checkpoint_probe: bool = False,
     ) -> CrawlResult:
-        run_id, resumed = self.store.begin_run()
-
         if browser is not None:
             return self._run_with_browser(
                 browser,
-                run_id=run_id,
-                resumed=resumed,
-                interactive=interactive,
                 expand_safe=expand_safe,
                 checkpoint_probe=checkpoint_probe,
             )
 
-        with BrowserSession(self.settings, headless=not interactive) as owned_browser:
+        with BrowserSession(self.settings, headless=True) as owned_browser:
             return self._run_with_browser(
                 owned_browser,
-                run_id=run_id,
-                resumed=resumed,
-                interactive=interactive,
                 expand_safe=expand_safe,
                 checkpoint_probe=checkpoint_probe,
             )
@@ -443,18 +436,22 @@ class Crawler:
         self,
         browser: BrowserSession,
         *,
-        run_id: str,
-        resumed: bool,
-        interactive: bool,
         expand_safe: bool,
         checkpoint_probe: bool,
     ) -> CrawlResult:
         checkpoint_resumed = False
         page = browser.page
         assert page is not None
-        self._run_id = run_id
         context = browser.context
         assert context is not None
+        start_url = canonical_url(browser.ensure_authenticated())
+        _require_portal_page(page)
+        self.store.bind_patient(
+            PortalReads(page, self.store, "").current_patient_fingerprint(),
+            adopt_legacy=self.settings.adopt_legacy_archive,
+        )
+        run_id, resumed = self.store.begin_run()
+        self._run_id = run_id
 
         if self.store.get_meta("checkpoint_probe_pending") == run_id:
             checkpoint_resumed = True
@@ -464,28 +461,32 @@ class Crawler:
                 f"run_id={run_id};resumed_at={self.store.get_meta('active_run_id')}",
             )
 
-        # Authentication and the crawl intentionally share the exact same
-        # BrowserSession. Do not close/reopen Chrome between MitID and crawling.
-        start_url = canonical_url(browser.ensure_authenticated(interactive=interactive))
-        _require_portal_page(page)
         self._capture_page = page
         callback = self._capture_response
         guard = self._guard_request
         context.route("**/*", guard)
         context.on("response", callback)
         try:
-            return self._crawl_authenticated(
+            result = self._crawl_authenticated(
                 browser, page, start_url=start_url, run_id=run_id, resumed=resumed,
-                interactive=interactive, expand_safe=expand_safe,
+                expand_safe=expand_safe,
                 checkpoint_probe=checkpoint_probe, checkpoint_resumed=checkpoint_resumed,
             )
+            if result.checkpoint_interrupted:
+                return result
+            if self.settings.targeted_reads:
+                browser.ensure_authenticated()
+                result.targeted_errors = PortalReads(page, self.store, run_id).capture()
+            if result.pending == 0 and result.targeted_errors == 0:
+                self.store.finish_run(run_id)
+            return result
         finally:
             self._capture_page = None
             context.remove_listener("response", callback)
             context.unroute("**/*", guard)
 
     def _crawl_authenticated(self, browser, page, *, start_url: str, run_id: str,
-                             resumed: bool, interactive: bool, expand_safe: bool,
+                             resumed: bool, expand_safe: bool,
                              checkpoint_probe: bool, checkpoint_resumed: bool) -> CrawlResult:
         visited = 0
         if eligible_url(start_url):
@@ -515,7 +516,12 @@ class Crawler:
                     # same browser context. A fresh MitID login is requested
                     # only when the portal actually requires it.
                     self._capture_page = None
-                    browser.ensure_authenticated(interactive=interactive)
+                    browser.ensure_authenticated()
+                    fingerprint = PortalReads(page, self.store, run_id).current_patient_fingerprint()
+                    try:
+                        self.store.bind_patient(fingerprint)
+                    except ArchivePatientMismatch as exc:
+                        raise AuthRequired(str(exc)) from None
                     page.goto(url, wait_until="domcontentloaded")
                     _require_portal_page(page)
                     self._capture_page = page
@@ -545,7 +551,7 @@ class Crawler:
                 self.store.mark_page_done(
                     url,
                     title=title,
-                    local_path=str(path.relative_to(self.store.root)),
+                    local_path=str(path),
                     digest=digest,
                 )
 
@@ -577,8 +583,6 @@ class Crawler:
 
         pending = self.store.pending_count(run_id, self.settings.max_retries)
         exhausted = self.store.exhausted_error_count(run_id, self.settings.max_retries)
-        if pending == 0:
-            self.store.finish_run(run_id)
         return CrawlResult(
             run_id=run_id,
             pages_visited=visited,

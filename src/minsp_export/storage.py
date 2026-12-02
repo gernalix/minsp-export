@@ -10,6 +10,13 @@ import uuid
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+DATABASE_NAME = "state.sqlite"
+
+
+class ArchivePatientMismatch(ValueError):
+    pass
+
+
 SENSITIVE_QUERY_PARTS = ("token", "auth", "session", "code", "ticket", "key", "secret")
 DIAGNOSTIC_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
@@ -83,22 +90,25 @@ class StateStore:
         if root.is_symlink():
             raise ValueError("symbolic link in export root")
         self.root = secure_dir(root)
-        for rel in ("raw/html", "raw/json", "raw/pdf", "raw/attachments", "manifests", "logs", "normalized", "text"):
-            current = self.root
-            for part in Path(rel).parts:
-                current /= part
-                if current.is_symlink():
-                    raise ValueError("symbolic link in export directory")
-            secure_dir(self.root / rel)
-        self.db_path = self.root / "state.sqlite"
+        self.db_path = self.root / DATABASE_NAME
         for suffix in ("", "-wal", "-shm", "-journal"):
             if self.db_path.with_name(self.db_path.name + suffix).is_symlink():
                 raise ValueError("symbolic link in export state")
+        fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
         self.conn = sqlite3.connect(self.db_path)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self._init_schema()
+        try:
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            self._init_schema()
+            self._migrate_legacy_artifacts()
+        except BaseException:
+            self.conn.close()
+            raise
 
     def _init_schema(self) -> None:
         self.conn.executescript(
@@ -127,7 +137,8 @@ class StateStore:
                 local_path TEXT NOT NULL,
                 content_type TEXT,
                 bytes INTEGER NOT NULL,
-                first_seen_at TEXT NOT NULL
+                first_seen_at TEXT NOT NULL,
+                content BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS artifact_sources(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -155,9 +166,33 @@ class StateStore:
             );
             CREATE INDEX IF NOT EXISTS idx_observations_run_kind
                 ON observations(run_id,kind);
+            CREATE TABLE IF NOT EXISTS reports(
+                run_id TEXT NOT NULL REFERENCES runs(run_id),
+                kind TEXT NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (run_id, kind)
+            );
             """
         )
         self.conn.commit()
+
+    def _migrate_legacy_artifacts(self) -> None:
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(artifacts)")}
+        if "content" in columns:
+            return
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:
+            columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(artifacts)")}
+            if "content" in columns:
+                return
+            self.conn.execute("ALTER TABLE artifacts ADD COLUMN content BLOB")
+            rows = self.conn.execute("SELECT sha256,local_path,bytes FROM artifacts").fetchall()
+            for row in rows:
+                content = contained_file(self.root, row["local_path"], "raw").read_bytes()
+                if len(content) != row["bytes"] or sha256_bytes(content) != row["sha256"]:
+                    raise ValueError(f"legacy artifact failed integrity check: {row['sha256']}")
+                self.conn.execute("UPDATE artifacts SET content=? WHERE sha256=?", (content, row["sha256"]))
 
     def close(self) -> None:
         self.conn.close()
@@ -175,6 +210,18 @@ class StateStore:
                 (key, value),
             )
         self.conn.commit()
+
+    def bind_patient(self, fingerprint: str, *, adopt_legacy: bool = False) -> None:
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:
+            owner = self.get_meta("archive_patient")
+            if owner == fingerprint:
+                return
+            if owner:
+                raise ArchivePatientMismatch("archive belongs to another MinSP patient")
+            if not adopt_legacy and self.conn.execute("SELECT EXISTS(SELECT 1 FROM artifacts)").fetchone()[0]:
+                raise ArchivePatientMismatch("legacy archive patient is unknown; use a new --output or explicitly adopt the archive")
+            self.conn.execute("INSERT INTO meta(key,value) VALUES('archive_patient',?)", (fingerprint,))
 
     def begin_run(self) -> tuple[str, bool]:
         active = self.get_meta("active_run_id")
@@ -355,98 +402,45 @@ class StateStore:
         ext = extension or {"html": ".html", "json": ".json", "pdf": ".pdf"}.get(kind, ".bin")
         if ext and not ext.startswith("."):
             ext = "." + ext
-        path = self.root / "raw" / kind / f"{digest}{ext}"
-        if not path.exists():
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, path)
-            try:
-                path.chmod(0o600)
-            except OSError:
-                pass
-        rel = str(path.relative_to(self.root))
+        path = Path("raw") / kind / f"{digest}{ext}"
         now = utc_now()
-        artifact_insert = self.conn.execute(
-            """
-            INSERT OR IGNORE INTO artifacts(sha256,kind,local_path,content_type,bytes,first_seen_at)
-            VALUES(?,?,?,?,?,?)
-            """,
-            (digest, kind, rel, content_type, len(data), now),
-        )
-        self.conn.execute(
-            "INSERT OR IGNORE INTO artifact_sources(sha256,source_url,captured_at) VALUES(?,?,?)",
-            (digest, redact_url(source_url or ""), now),
-        )
-        self.conn.commit()
-        if artifact_insert.rowcount:
-            manifest = {
-                "bytes": len(data),
-                "captured_at": now,
-                "content_type": content_type,
-                "kind": kind,
-                "path": rel,
-                "sha256": digest,
-                "source_url": redact_url(source_url or ""),
-            }
-            with (self.root / "manifests" / "files.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n")
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO artifacts
+                    (sha256,kind,local_path,content_type,bytes,first_seen_at,content)
+                VALUES(?,?,?,?,?,?,?)
+                """,
+                (digest, kind, str(path), content_type, len(data), now, data),
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO artifact_sources(sha256,source_url,captured_at) VALUES(?,?,?)",
+                (digest, redact_url(source_url or ""), now),
+            )
         return path, digest
-
-    def rebuild_manifest(self) -> Path:
-        path = self.root / "manifests" / "files.jsonl"
-        tmp = path.with_name(path.name + ".tmp")
-        rows = self.conn.execute(
-            """
-            SELECT a.sha256,a.kind,a.local_path,a.content_type,a.bytes,a.first_seen_at,
-                   COALESCE((SELECT s.source_url FROM artifact_sources s
-                             WHERE s.sha256=a.sha256 ORDER BY s.id LIMIT 1),'') AS source_url
-            FROM artifacts a ORDER BY a.sha256
-            """
-        ).fetchall()
-        with tmp.open("w", encoding="utf-8") as fh:
-            for row in rows:
-                item = {
-                    "bytes": row["bytes"],
-                    "captured_at": row["first_seen_at"],
-                    "content_type": row["content_type"],
-                    "kind": row["kind"],
-                    "path": row["local_path"],
-                    "sha256": row["sha256"],
-                    "source_url": redact_url(row["source_url"]),
-                }
-                fh.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
-        os.replace(tmp, path)
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
-        return path
 
     def verify_artifacts(self) -> dict[str, object]:
         errors: list[str] = []
-        rows = self.conn.execute(
-            "SELECT sha256,local_path,bytes FROM artifacts ORDER BY sha256"
-        ).fetchall()
+        rows = self.conn.execute("SELECT sha256,bytes,content FROM artifacts ORDER BY sha256")
+        count = 0
         for row in rows:
-            try:
-                path = contained_file(self.root, row["local_path"], "raw")
-            except ValueError:
-                errors.append(f"invalid_artifact_path:{row['sha256']}")
-                continue
-            data = path.read_bytes()
-            if len(data) != row["bytes"]:
-                errors.append(f"size:{row['local_path']}")
-            if sha256_bytes(data) != row["sha256"]:
-                errors.append(f"sha256:{row['local_path']}")
-        self.rebuild_manifest()
-        manifest = self.root / "manifests" / "files.jsonl"
-        manifest_rows = sum(1 for line in manifest.read_text(encoding="utf-8").splitlines() if line)
-        if manifest_rows != len(rows):
-            errors.append(f"manifest_count:{manifest_rows}!={len(rows)}")
-        return {"artifacts": len(rows), "manifest_rows": manifest_rows, "errors": errors}
+            count += 1
+            content = row["content"]
+            if content is None or len(content) != row["bytes"] or sha256_bytes(content) != row["sha256"]:
+                errors.append(row["sha256"])
+        return {"artifacts": count, "errors": errors}
 
-    def write_coverage_report(self, run_id: str) -> Path:
-        path = self.root / "manifests" / "coverage.json"
+    def store_report(self, run_id: str, kind: str, report: dict) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO reports(run_id,kind,data) VALUES(?,?,?)
+                ON CONFLICT(run_id,kind) DO UPDATE SET data=excluded.data
+                """,
+                (run_id, kind, json.dumps(report, ensure_ascii=False)),
+            )
+
+    def write_coverage_report(self, run_id: str) -> dict:
         page_rows = self.conn.execute(
             "SELECT url,status,title,last_error FROM pages WHERE run_id=? ORDER BY url",
             (run_id,),
@@ -469,14 +463,8 @@ class StateStore:
             "pages": pages,
             "observations": [sanitize_observation(dict(row)) for row in observation_rows],
         }
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
-        return path
+        self.store_report(run_id, "coverage", payload)
+        return payload
 
     def summary(self) -> dict[str, object]:
         page_counts = {
@@ -491,5 +479,5 @@ class StateStore:
             "active_run_id": self.get_meta("active_run_id"),
             "pages": page_counts,
             "artifacts": artifacts,
-            "state_db": str(self.db_path),
+            "database": str(self.db_path),
         }

@@ -4,18 +4,18 @@ import json
 import sqlite3
 import tempfile
 import unittest
-import zipfile
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from minsp_export import cli
-from minsp_export.archive import ARCHIVE_NAME, build_complete_archive, write_final_report
+from minsp_export.report import write_final_report
 from minsp_export.browser import BrowserSession
 from minsp_export.crawler import Crawler, CrawlResult, canonical_url, eligible_url, response_kind
 from minsp_export.normalize import Normalizer, classify_dict
-from minsp_export.render import render_markdown, search
-from minsp_export.storage import StateStore, redact_url
+from minsp_export.render import search
+from minsp_export.storage import ArchivePatientMismatch, StateStore, redact_url
 
 
 class BrowserAuthUrlTests(unittest.TestCase):
@@ -177,7 +177,7 @@ class StateTests(unittest.TestCase):
             self.assertEqual(store.pending_count(run2, 3), 1)
             store.close()
 
-    def test_manifest_deduplicates_and_verifies_artifacts(self):
+    def test_database_deduplicates_and_verifies_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = StateStore(Path(tmp))
             payload = b"same clinical payload"
@@ -199,7 +199,6 @@ class StateTests(unittest.TestCase):
             self.assertEqual(first_sha, second_sha)
             verification = store.verify_artifacts()
             self.assertEqual(verification["artifacts"], 1)
-            self.assertEqual(verification["manifest_rows"], 1)
             self.assertEqual(verification["errors"], [])
             store.close()
 
@@ -216,7 +215,7 @@ class StateTests(unittest.TestCase):
             }
             store.observe(**values)
             store.observe(**values)
-            report = json.loads(store.write_coverage_report(run_id).read_text(encoding="utf-8"))
+            report = store.write_coverage_report(run_id)
             self.assertEqual(len(report["observations"]), 1)
             store.close()
 
@@ -344,113 +343,62 @@ class ReadOnlyTabTests(unittest.TestCase):
         self.assertEqual(store.observe.call_args.kwargs["kind"], "tab_snapshot")
 
 
-class ArchiveTests(unittest.TestCase):
-    def test_complete_archive_is_allowlisted_and_state_copy_is_sanitized(self):
+class UnifiedDatabaseTests(unittest.TestCase):
+    def test_database_contains_raw_binary_and_provenance_without_side_files(self):
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            root = base / "export"
+            root = Path(tmp)
             store = StateStore(root)
             run_id, _ = store.begin_run()
-            source_url = (
-                "https://minsundhedsplatform.dk/mychartppr1/app/results"
-                "?token=abc"
-            )
-            store.enqueue(source_url, 0, run_id)
-            path, digest = store.save_artifact(
-                kind="html",
-                data=b"<html><title>Results</title><body>Laboratory results</body></html>",
-                source_url=source_url,
-                content_type="text/html",
-                extension=".html",
-            )
-            store.mark_page_done(
-                source_url,
-                title="Results",
-                local_path=str(path.relative_to(root)),
-                digest=digest,
-            )
-            other_url = source_url.replace("token=abc", "token=fixture-private-other")
-            store.enqueue(other_url, 0, run_id)
-            store.conn.execute(
-                "UPDATE pages SET last_error=? WHERE url=?",
-                ("Navigation failed at " + other_url, other_url),
-            )
-            store.conn.commit()
+            raw_pdf = b"%PDF- synthetic binary\x00"
+            path, digest = store.save_artifact(kind="pdf", data=raw_pdf, source_url=None)
+            store.write_coverage_report(run_id)
             store.finish_run(run_id)
-            store.observe(
-                run_id=run_id,
-                page_url="https://minsundhedsplatform.dk/mychartppr1/app/results",
-                kind="control:tab",
-                label="Laboratory",
-            )
-            store.observe(
-                run_id=run_id,
-                page_url="https://minsundhedsplatform.dk/mychartppr1/app/results",
-                kind="tab_snapshot",
-                label="Laboratory",
-            )
-            for suffix in ("one", "two"):
-                legacy = f"https://fixture-credential-{suffix}@example.invalid/read?token={suffix}"
-                store.conn.execute(
-                    "INSERT INTO artifact_sources(sha256,source_url,captured_at) VALUES(?,?,?)",
-                    (digest, legacy, "legacy"),
-                )
-                store.conn.execute(
-                    """INSERT INTO observations(run_id,page_url,kind,label,target_url,observed_at)
-                       VALUES(?,?,?,?,?,?)""",
-                    (run_id, legacy, "legacy", "Fixture", legacy, "legacy"),
-                )
-            store.conn.commit()
-            coverage = store.write_coverage_report(run_id)
-            self.assertNotIn("fixture-private-other", coverage.read_text())
-            self.assertNotIn("fixture-credential-", coverage.read_text())
-            self.assertEqual(store.verify_artifacts()["errors"], [])
-            db_path = Normalizer(store).build()
-            render_markdown(db_path, root / "text" / "complete-medical-record.md")
-            write_final_report(store, db_path, run_id)
+            self.assertEqual(Normalizer(store).build(), store.db_path)
+            write_final_report(store, run_id)
+            store.close()
+            self.assertEqual([item.name for item in root.iterdir()], ["state.sqlite"])
+            with closing(sqlite3.connect(root / "state.sqlite")) as db:
+                self.assertEqual(db.execute(
+                    "SELECT content,local_path FROM artifacts WHERE sha256=?", (digest,)
+                ).fetchone(), (raw_pdf, str(path)))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM documents").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM reports").fetchone()[0], 3)
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
-            (root / "raw" / "unregistered.txt").write_text("unregistered fixture")
-            archive = build_complete_archive(store)
-            self.assertEqual(archive, base / ARCHIVE_NAME)
-            with zipfile.ZipFile(archive) as zf:
-                names = set(zf.namelist())
-                self.assertIn("state.sqlite", names)
-                self.assertIn("normalized/health.sqlite", names)
-                self.assertIn("text/complete-medical-record.md", names)
-                self.assertIn("manifests/inventory.json", names)
-                self.assertIn("manifests/final-report.json", names)
-                self.assertTrue(any(name.startswith("raw/html/") for name in names))
-                self.assertFalse(any(name.startswith("logs/") for name in names))
-                self.assertNotIn("raw/unregistered.txt", names)
-                self.assertNotIn(b"fixture-private-other", zf.read("state.sqlite"))
-                self.assertNotIn(b"token=abc", zf.read("state.sqlite"))
-                self.assertNotIn(b"fixture-credential-", zf.read("state.sqlite"))
-                extracted = Path(zf.extract("state.sqlite", base / "extracted"))
+    def test_legacy_bytes_are_verified_and_copied_without_removing_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root)
+            original = b"<p>Synthetic legacy note</p>"
+            path, digest = store.save_artifact(kind="html", data=original, source_url=None)
+            store.conn.execute("ALTER TABLE artifacts DROP COLUMN content")
+            store.close()
+            source = root / path
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "legacy artifact failed integrity check"):
+                StateStore(root)
+            with closing(sqlite3.connect(root / "state.sqlite")) as db:
+                self.assertNotIn("content", {row[1] for row in db.execute("PRAGMA table_info(artifacts)")})
+            source.write_bytes(original)
+            store = StateStore(root)
+            self.assertEqual(store.conn.execute(
+                "SELECT content FROM artifacts WHERE sha256=?", (digest,)
+            ).fetchone()[0], original)
+            self.assertEqual(store.verify_artifacts(), {"artifacts": 1, "errors": []})
+            store.close()
+            self.assertEqual(source.read_bytes(), original)
 
-            archived = sqlite3.connect(extracted)
-            archived_urls = archived.execute("SELECT url FROM pages ORDER BY rowid").fetchall()
-            self.assertEqual(archived.execute("PRAGMA integrity_check").fetchone(), ("ok",))
-            self.assertEqual(archived.execute("SELECT count(*) FROM observations WHERE kind='legacy'").fetchone(),
-                             (2,))
-            self.assertEqual(archived.execute("SELECT count(*) FROM artifact_sources WHERE captured_at='legacy'").fetchone(),
-                             (2,))
-            archived.close()
-            self.assertEqual(len(archived_urls), 2)
-            self.assertNotEqual(archived_urls[0], archived_urls[1])
-            live_url = store.conn.execute("SELECT url FROM pages").fetchone()[0]
-            self.assertIn("token=abc", live_url)
-            old_zip = archive.read_bytes()
-            old_db = db_path.read_bytes()
-            outside = base / "outside.txt"
-            outside.write_text("unrelated fixture")
-            path.unlink()
-            path.symlink_to(outside)
-            with self.assertRaisesRegex(ValueError, "symbolic link"):
-                build_complete_archive(store)
-            with self.assertRaisesRegex(ValueError, "symbolic link"):
-                Normalizer(store).build()
-            self.assertEqual(archive.read_bytes(), old_zip)
-            self.assertEqual(db_path.read_bytes(), old_db)
+    def test_legacy_owner_is_explicit_and_cannot_be_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp))
+            store.save_artifact(kind="json", data=b"{}", source_url=None)
+            with self.assertRaises(ArchivePatientMismatch):
+                store.bind_patient("first")
+            store.bind_patient("first", adopt_legacy=True)
+            store.bind_patient("first")
+            with self.assertRaises(ArchivePatientMismatch):
+                store.bind_patient("second", adopt_legacy=True)
             store.close()
 
     def test_final_report_rejects_an_unsnapshotted_read_only_tab(self):
@@ -465,9 +413,9 @@ class ArchiveTests(unittest.TestCase):
                 label="Appointments",
             )
             store.finish_run(run_id)
-            db_path = Normalizer(store).build()
+            Normalizer(store).build()
             with self.assertRaisesRegex(RuntimeError, "read_only_tab_coverage_incomplete"):
-                write_final_report(store, db_path, run_id)
+                write_final_report(store, run_id)
             store.close()
 
     def test_unavailable_read_only_tab_is_reported_as_not_exposed(self):
@@ -491,9 +439,8 @@ class ArchiveTests(unittest.TestCase):
                 label="Third-party apps",
             )
             store.finish_run(run_id)
-            db_path = Normalizer(store).build()
-            report_path = write_final_report(store, db_path, run_id)
-            report = json.loads(report_path.read_text(encoding="utf-8"))
+            Normalizer(store).build()
+            report = write_final_report(store, run_id)
             self.assertEqual(report["read_only_tabs"]["missing"], [])
             self.assertEqual(
                 report["read_only_tabs"]["not_exposed_or_not_actionable"],
@@ -503,16 +450,13 @@ class ArchiveTests(unittest.TestCase):
 
 
 class ExportWorkflowTests(unittest.TestCase):
-    @patch("minsp_export.cli.build_complete_archive")
     @patch("minsp_export.cli.write_final_report")
-    @patch("minsp_export.cli.render_markdown")
     @patch("minsp_export.cli.Normalizer")
     @patch("minsp_export.cli.Crawler")
     @patch("minsp_export.cli.BrowserSession")
     @patch("minsp_export.cli.StateStore")
     def test_export_reopens_checkpoint_without_reopening_browser(
-        self, state_store, browser_session, crawler_cls, normalizer, render_markdown,
-        write_final_report, build_complete_archive
+        self, state_store, browser_session, crawler_cls, normalizer, write_final_report
     ):
         first_store = MagicMock()
         second_store = MagicMock()
@@ -528,16 +472,11 @@ class ExportWorkflowTests(unittest.TestCase):
         second_crawler.run.return_value = CrawlResult(
             "run", 2, 0, 0, True, checkpoint_resumed=True
         )
-        second_store.write_coverage_report.return_value = Path("coverage.json")
         second_store.verify_artifacts.return_value = {
             "artifacts": 3,
-            "manifest_rows": 3,
             "errors": [],
         }
-        normalizer.return_value.build.return_value = Path("health.sqlite")
-        render_markdown.return_value = Path("complete-medical-record.md")
-        write_final_report.return_value = Path("final-report.json")
-        build_complete_archive.return_value = Path(ARCHIVE_NAME)
+        normalizer.return_value.build.return_value = Path("state.sqlite")
         args = SimpleNamespace(
             output="/tmp/export",
             profile="/tmp/profile",
@@ -551,8 +490,7 @@ class ExportWorkflowTests(unittest.TestCase):
         first_store.close.assert_called_once()
         self.assertIs(first_crawler.run.call_args.kwargs["browser"], browser)
         self.assertIs(second_crawler.run.call_args.kwargs["browser"], browser)
-        write_final_report.assert_called_once_with(second_store, Path("health.sqlite"), "run")
-        build_complete_archive.assert_called_once_with(second_store)
+        write_final_report.assert_called_once_with(second_store, "run")
 
 
 if __name__ == "__main__":

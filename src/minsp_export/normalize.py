@@ -6,13 +6,14 @@ import re
 import shutil
 import sqlite3
 import subprocess
-import tempfile
-from contextlib import closing
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
-from .storage import StateStore, contained_file, redact_url
+from .portal_reads import BASE, READ_PATHS
+from .portal_records import portal_records
+from .storage import StateStore, redact_url
 
 DATE_RE = re.compile(r"\b(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\b")
 
@@ -172,12 +173,13 @@ def _extract_date(obj: dict[str, Any], text: str) -> str | None:
     return match.group(0) if match else None
 
 
-def _extract_pdf_text(path: Path) -> str:
+def _extract_pdf_text(content: bytes) -> str:
     if shutil.which("pdftotext") is None:
         return ""
     try:
         proc = subprocess.run(
-            ["pdftotext", "-layout", str(path), "-"],
+            ["pdftotext", "-layout", "-", "-"],
+            input=content,
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -189,9 +191,8 @@ def _extract_pdf_text(path: Path) -> str:
 
 
 SCHEMA = """
-PRAGMA foreign_keys=ON;
 CREATE TABLE source_artifacts(
-    sha256 TEXT PRIMARY KEY,
+    sha256 TEXT PRIMARY KEY REFERENCES artifacts(sha256),
     kind TEXT NOT NULL,
     local_path TEXT NOT NULL,
     content_type TEXT,
@@ -220,31 +221,39 @@ CREATE TABLE appointments(record_id TEXT PRIMARY KEY REFERENCES records(record_i
 CREATE TABLE messages(record_id TEXT PRIMARY KEY REFERENCES records(record_id) ON DELETE CASCADE,sender TEXT,recipient TEXT,subject TEXT,direction TEXT);
 CREATE TABLE procedures(record_id TEXT PRIMARY KEY REFERENCES records(record_id) ON DELETE CASCADE,procedure_name TEXT,status TEXT);
 CREATE TABLE questionnaires(record_id TEXT PRIMARY KEY REFERENCES records(record_id) ON DELETE CASCADE,questionnaire_name TEXT,status TEXT);
+CREATE TABLE measurements(record_id TEXT PRIMARY KEY REFERENCES records(record_id) ON DELETE CASCADE,name TEXT,value_text TEXT,unit TEXT);
+CREATE TABLE referrals(record_id TEXT PRIMARY KEY REFERENCES records(record_id) ON DELETE CASCADE,destination TEXT,referred_by TEXT,end_at TEXT,status TEXT);
 CREATE TABLE documents(record_id TEXT PRIMARY KEY REFERENCES records(record_id) ON DELETE CASCADE,document_type TEXT,file_path TEXT,mime_type TEXT);
 CREATE TABLE providers(provider_id TEXT PRIMARY KEY,name TEXT NOT NULL,specialty TEXT);
 CREATE TABLE departments(department_id TEXT PRIMARY KEY,name TEXT NOT NULL);
 """
 
 
+DERIVED_TABLES = (
+    "search_index", "departments", "providers", "documents", "referrals", "measurements",
+    "questionnaires", "procedures", "messages", "appointments", "allergies", "medications",
+    "diagnoses", "imaging_reports", "encounters", "clinical_notes", "lab_results",
+    "records", "source_artifacts",
+)
+
+
 class Normalizer:
     def __init__(self, store: StateStore):
         self.store = store
-        self.db_path = store.root / "normalized" / "health.sqlite"
 
     def build(self) -> Path:
-        for suffix in ("-wal", "-shm", "-journal"):
-            if self.db_path.with_name(self.db_path.name + suffix).exists():
-                raise RuntimeError("Close normalized database consumers before rebuilding")
-        with tempfile.TemporaryDirectory(prefix=".normalize-", dir=self.db_path.parent) as directory:
-            staged = Path(directory) / self.db_path.name
-            with closing(sqlite3.connect(staged)) as conn:
-                self._populate(conn)
-            staged.chmod(0o600)
-            staged.replace(self.db_path)
-        return self.db_path
+        conn = self.store.conn
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            for table in DERIVED_TABLES:
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            self._populate(conn)
+        return self.store.db_path
 
     def _populate(self, conn: sqlite3.Connection) -> None:
-        conn.executescript(SCHEMA)
         try:
             conn.execute(
                 "CREATE VIRTUAL TABLE search_index USING fts5(record_id UNINDEXED, category, title, body, tokenize='unicode61 remove_diacritics 2')"
@@ -262,7 +271,7 @@ class Normalizer:
             FROM artifacts a
             ORDER BY a.first_seen_at, a.sha256
             """
-        ).fetchall()
+        )
 
         for artifact in rows:
             conn.execute(
@@ -270,16 +279,13 @@ class Normalizer:
                 (artifact["sha256"], artifact["kind"], artifact["local_path"],
                  artifact["content_type"], artifact["bytes"], redact_url(artifact["source_url"] or "")),
             )
-            path = contained_file(self.store.root, artifact["local_path"], "raw")
+            content = artifact["content"]
             if artifact["kind"] == "html":
-                self._normalize_html(conn, artifact, path)
+                self._normalize_html(conn, artifact, content)
             elif artifact["kind"] == "json":
-                self._normalize_json(conn, artifact, path)
+                self._normalize_json(conn, artifact, content)
             elif artifact["kind"] in ("pdf", "attachments"):
-                self._normalize_document(conn, artifact, path)
-
-        conn.commit()
-        conn.execute("PRAGMA optimize")
+                self._normalize_document(conn, artifact, content)
 
     def _insert_record(self, conn, artifact, *, record_id, category, occurred_at, title, body, obj=None) -> None:
         if not body.strip() and not title:
@@ -301,9 +307,9 @@ class Normalizer:
         if obj is not None or category in DOMAIN_CATEGORIES:
             self._insert_specific(conn, record_id, category, obj or {}, body)
 
-    def _normalize_html(self, conn, artifact, path: Path) -> None:
+    def _normalize_html(self, conn, artifact, content: bytes) -> None:
         parser = VisibleTextParser()
-        parser.feed(path.read_text(encoding="utf-8", errors="replace"))
+        parser.feed(content.decode("utf-8", errors="replace"))
         title = " ".join(parser.title_parts).strip() or Path(artifact["local_path"]).name
         body = "\n".join(parser.parts)
         category = "page"
@@ -320,17 +326,33 @@ class Normalizer:
             title=title, body=body,
         )
 
-    def _normalize_json(self, conn, artifact, path: Path) -> None:
+    def _normalize_json(self, conn, artifact, content: bytes) -> None:
         try:
-            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            data = json.loads(content)
         except Exception:
             return
         source_url = artifact["source_url"] or ""
-        for pointer, obj in _walk_dicts(data):
-            category = classify_dict(obj, source_url)
+        path_prefix = urlsplit(BASE).path
+        source_path = urlsplit(source_url).path
+        endpoint = next(
+            (path for path in READ_PATHS if (path_prefix + path).casefold() == source_path.casefold()),
+            None,
+        )
+        if endpoint:
+            records = portal_records(endpoint, data)
+        else:
+            records = ((pointer, classify_dict(obj, source_url), obj) for pointer, obj in _walk_dicts(data))
+        for pointer, category, obj in records:
             if not category:
                 continue
-            body = "\n".join(_all_scalar_text(obj))
+            if endpoint and isinstance(obj.get("html"), str):
+                parser = VisibleTextParser()
+                parser.feed(obj["html"])
+                body = "\n".join(parser.parts)
+                if category == "imaging_report":
+                    obj = {**obj, "report": body}
+            else:
+                body = "\n".join(_all_scalar_text(obj))
             title = _pick(
                 obj,
                 ("title", "name", "testName", "componentName", "subject",
@@ -351,8 +373,9 @@ class Normalizer:
                 occurred_at=None, title="Captured MyChart JSON payload", body=whole,
             )
 
-    def _normalize_document(self, conn, artifact, path: Path) -> None:
-        body = _extract_pdf_text(path) if artifact["kind"] == "pdf" or path.suffix.lower() == ".pdf" else ""
+    def _normalize_document(self, conn, artifact, content: bytes) -> None:
+        path = Path(artifact["local_path"])
+        body = _extract_pdf_text(content) if artifact["kind"] == "pdf" or path.suffix.lower() == ".pdf" else ""
         rid = _record_id(artifact["sha256"], "$document", "document")
         self._insert_record(
             conn, artifact, record_id=rid, category="document",
@@ -376,6 +399,10 @@ class Normalizer:
                 (rid, p("testName","componentName","name"), value, num, p("unit"),
                  p("referenceRange","normalRange"), p("abnormalFlag","flag","status")),
             )
+        elif category == "measurement":
+            conn.execute("INSERT OR IGNORE INTO measurements VALUES(?,?,?,?)", (rid, p("title"), p("value"), p("unit")))
+        elif category == "referral":
+            conn.execute("INSERT OR IGNORE INTO referrals VALUES(?,?,?,?,?)", (rid, p("title"), p("referredBy"), p("endDate"), p("status")))
         elif category == "clinical_note":
             conn.execute("INSERT OR IGNORE INTO clinical_notes VALUES(?,?,?)", (rid, p("noteType","type"), p("author","provider")))
         elif category == "encounter":
