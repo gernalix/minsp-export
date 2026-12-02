@@ -51,6 +51,7 @@ is unavailable. A web session can expire or end when Chrome closes.
 
 ```bash
 minsp-export export
+minsp-export export --chrome-session
 minsp-export crawl
 minsp-export export --pages-only
 
@@ -59,6 +60,13 @@ minsp-export normalize
 minsp-export status
 minsp-export search "example analyte"
 ```
+
+With a session already open in ordinary Chrome, `--chrome-session` uses the
+locally paired OpenCode Browse client. It opens a background MinSP tab for
+only the targeted read-only JSON requests, validates the selected patient,
+and closes the tab when done. Chrome keeps its own session. Temporary
+transfer files are confined to the local relay's private directory, and the
+results are persisted in the same SQLite archive.
 
 The targeted reader captures labs including inpatient results, radiology reports,
 home measurements, diagnoses, visit summaries and notes, and referrals.

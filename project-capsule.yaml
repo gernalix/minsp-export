@@ -17,7 +17,7 @@ repository:
   branch_policy: Canonical repository follows origin/main; make changes in isolated
     repo-task worktrees and integrate through the guarded single-writer lane.
 architecture:
-  summary: A Python CLI reuses an existing dedicated Chrome session, captures
+  summary: A Python CLI reuses an existing local Chrome session, captures
     portal pages and approved read-only JSON endpoints, checkpoints raw artifacts in
     SQLite, then builds searchable clinical tables and reports in the same database.
   entrypoints:
@@ -36,6 +36,8 @@ dependencies:
 - name: Google Chrome stable
   purpose: Persistent user-controlled browser session; no credentials are automated
     or stored by the project.
+- name: OpenCode Browse (optional)
+  purpose: Retrieve approved read-only JSON in an existing local Chrome session.
 - name: pdftotext (optional)
   purpose: Extract searchable text from captured PDFs.
 data:

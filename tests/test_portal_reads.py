@@ -117,6 +117,22 @@ class PortalReadTests(unittest.TestCase):
                         "SELECT 1 FROM records WHERE category='clinical_note' AND body='Synthetic note'"
                     ).fetchone())
 
+    def test_empty_token_endpoint_uses_native_hidden_field_and_skips_empty_flowsheet(self):
+        page = Mock(url=PORTAL_HOME)
+        page.request.get.return_value = response(None)
+        page.request.get.return_value.body.return_value = b""
+        page.locator.return_value.evaluate_all.return_value = ["synthetic-csrf"]
+        payloads = {FLOWSHEETS: {"flowsheets": [
+            {"episodeId": "fixture-no-more", "readings": [], "hasMoreData": False},
+            {"episodeId": "fixture-needs-details", "readings": [], "hasMoreData": True},
+        ]}}
+        page.request.post.side_effect = lambda url, **_: response(payloads.get(url.removeprefix(BASE), {}))
+        self.assertEqual(PortalReads(page, Mock(), "test").capture(), 0)
+        details = [call for call in page.request.post.call_args_list if call.args[0] == BASE + READINGS]
+        self.assertEqual(len(details), 1)
+        self.assertEqual(details[0].kwargs["data"]["episodeId"], "fixture-needs-details")
+        self.assertEqual(details[0].kwargs["headers"]["__RequestVerificationToken"], "synthetic-csrf")
+
     def test_details_for_sensitive_encounters_are_not_requested(self):
         page = Mock(url=PORTAL_HOME)
         page.request.get.return_value = response("synthetic-csrf")

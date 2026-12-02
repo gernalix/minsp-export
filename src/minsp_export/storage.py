@@ -223,13 +223,16 @@ class StateStore:
                 raise ArchivePatientMismatch("legacy archive patient is unknown; use a new --output or explicitly adopt the archive")
             self.conn.execute("INSERT INTO meta(key,value) VALUES('archive_patient',?)", (fingerprint,))
 
-    def begin_run(self) -> tuple[str, bool]:
+    def begin_run(self, *, targeted_only: bool = False) -> tuple[str, bool]:
         active = self.get_meta("active_run_id")
-        if active:
+        if active and not targeted_only:
             return active, True
         run_id = uuid.uuid4().hex
         now = utc_now()
         self.conn.execute("INSERT INTO runs(run_id,started_at) VALUES(?,?)", (run_id, now))
+        if targeted_only:
+            self.conn.commit()
+            return run_id, False
         self.conn.execute(
             "UPDATE pages SET status='queued', tries=0, last_error=NULL, run_id=?, updated_at=?",
             (run_id, now),

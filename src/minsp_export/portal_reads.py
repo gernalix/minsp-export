@@ -56,6 +56,7 @@ class PortalReads:
     def __init__(self, page, store, run_id: str):
         if not is_portal_url(page.url):
             raise AuthRequired("AUTH_REQUIRED: expected an authenticated MinSP page")
+        self.page = page
         self.request = page.request
         self.page_url = page.url
         self.store = store
@@ -138,6 +139,12 @@ class PortalReads:
     def capture(self) -> int:
         try:
             token = self._fetch(CSRF_PATH).decode("utf-8").strip()
+            if not token:
+                tokens = self.page.locator('input[type="hidden"][name="__RequestVerificationToken"]').evaluate_all(
+                    "(fields) => [...new Set(fields.map(field => field.value).filter(Boolean))]"
+                )
+                if len(tokens) == 1:
+                    token = tokens[0]
             if token.startswith(('"', "{")):
                 token = json.loads(token)
                 if isinstance(token, dict):
@@ -194,7 +201,7 @@ class PortalReads:
         end = datetime.now(timezone.utc).isoformat()
         for sheet in object_items(sheets.get("flowsheets")):
             episode = string_id(sheet.get("episodeId"))
-            if episode and not sheet.get("readings"):
+            if episode and not sheet.get("readings") and sheet.get("hasMoreData") is not False:
                 yield READINGS, {"episodeId": episode, "endInstantIso": end, "numReadings": READINGS_LIMIT}
 
     @staticmethod
