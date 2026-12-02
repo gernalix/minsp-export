@@ -186,7 +186,7 @@ references:
   megavault: /home/daniele/MegaVault/megavault.sqlite
   c2: Historical-only format reference; no runtime or lifecycle dependency.
 freshness:
-  reviewed_commit: 6a45884471fc111a4c2bdd2b13114e2c2451d3c2
+  reviewed_commit: 9496d81913f52dff38b14b5635a97fcb0019fe69
   watch_paths:
   - src
   - tests
