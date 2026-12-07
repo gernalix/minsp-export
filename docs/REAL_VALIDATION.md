@@ -19,3 +19,23 @@ The live validator must:
 PASS requires evidence that every section exposed by the authenticated portal was either captured or explicitly documented as inaccessible or non-exportable.
 
 The existing-Chrome mode records its targeted scope separately. Its successful result covers approved JSON requests and does not attest a full traversal of the web portal.
+
+## Inspect an existing run without writing to the archive
+
+- Prefer the existing receipt. `minsp-export status` does not visit the
+  portal, but it opens the writable `StateStore` and may create files,
+  change permissions, initialize the schema or migrate legacy artifacts.
+  Do not use it as a no-change inspection of an active archive.
+- If an authorized metadata check is needed, use an explicitly read-only
+  SQLite connection on a consistent view. A snapshot must include committed
+  WAL changes; do not copy just the main file during a run or use immutable
+  mode on a live database. No record payloads, URLs, labels or IDs in handoffs.
+- In the final report, page states and observation counts are scoped to
+  `run_id`; raw and normalized totals cover the accumulated archive.
+  Archive size or integrity does not prove what the selected run fetched.
+- For `--chrome-session`, use the actual exit status, recorded scope,
+  and `targeted_errors`. `runs.errors` counts crawl-page errors; zero
+  there is not evidence that targeted requests or full traversal passed.
+
+Source: [CLI](../src/minsp_export/cli.py), [storage](../src/minsp_export/storage.py),
+[report](../src/minsp_export/report.py).

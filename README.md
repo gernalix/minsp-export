@@ -85,7 +85,8 @@ The targeted lists request up to 100 result groups or readings. Detail reads
 are capped and the visits endpoint provides a summary. The coverage report records these limits. A server may return fewer results or reject a request due
 to portal version or account differences. Read-only captures are tested with
 synthetic responses. See [the real validation contract](docs/REAL_VALIDATION.md)
-for authenticated coverage.
+for authenticated coverage. To verify an existing run without changing the local archive, see
+[read-only inspection and report scope](docs/REAL_VALIDATION.md#inspect-an-existing-run-without-writing-to-the-archive).
 
 ## Procedura per agenti
 
